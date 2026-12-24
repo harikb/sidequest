@@ -12,6 +12,8 @@ In about a second you have:
 - `<project>--exp1/`: an APFS clone of the whole project folder next to the original,
   including uncommitted changes, ignored files (`node_modules`, `.env`, build caches)
   and `.git`. It's an independent repository, and no disk is used until files change.
+  In a git project the clone is on a new branch, `sidequest/exp1`; the original stays on
+  its own branch.
 - A new Rex session named `exp1`, open in the same subfolder of the clone, running
   `claude --resume <session> --fork-session`. Claude picks up with the main
   conversation's full context, then goes its own way. The main session keeps running
@@ -37,28 +39,45 @@ of what each fork was for.
 sidequest NAME [--note TEXT] [--session ID] [--no-claude]   # fork and open a Rex session
 sidequest list                                              # this project's forks: new commits, changed files, note
 sidequest fetch NAME                                        # fork's HEAD -> branch sidequest/NAME in the original
-sidequest rm NAME [--yes]                                   # delete the fork and its conversation copy (asks first)
+sidequest rm NAME [--yes] [--force]                         # delete the fork and its conversation copy (asks first)
 ```
 
 - `NAME`: 1–40 characters of `a-z`, `0-9` and `-`.
-- `--session ID` forks a specific conversation instead of the project's most recent
-  one. Run from inside Claude Code (`! sidequest …`), the most recent one is the
-  current session.
+- By default the most recent conversation started in the current folder is forked, or, if
+  there is none, the most recent one started in the project's top folder. Run from inside
+  Claude Code (`! sidequest …`), that is normally the current session. `--session ID`
+  forks a specific one.
 - `--no-claude` opens a plain shell in the fork.
 - Run it anywhere inside the project. The fork is made from the git top level (or the
-  current folder outside git).
+  current folder outside git). Linked worktrees and submodules are refused: their `.git`
+  points to a repository elsewhere, which the clone would share.
+- `rm` lists uncommitted changes and commits that exist only in the fork, then asks.
+  `--yes` skips the question, but refuses if there are such commits; `--yes --force`
+  deletes them too. A commit is safe if the original has it on a branch or tag (you
+  fetched it) or a remote-tracking branch in the fork has it (you pushed it).
 
 ### Bringing work back
 
-Commit in the fork, then in the original:
+Commit in the fork. Then either push from there and open a pull request:
 
 ```sh
-sidequest fetch exp1          # creates/updates branch sidequest/exp1
+git push -u origin sidequest/exp1    # in the fork
+```
+
+This is fine: the fork is a full copy of the repository, with the same remotes, and runs
+as you with your credentials. Or, to merge, squash or cherry-pick without pushing, run in
+the original:
+
+```sh
+sidequest fetch exp1                 # creates/updates branch sidequest/exp1
 git merge --squash sidequest/exp1    # or cherry-pick, or merge
 sidequest rm exp1
 ```
 
 Uncommitted changes in the fork are not fetched; `fetch` warns about them.
+
+The fetched branch stays in the original after `rm`. To reuse the NAME, delete it first
+(`git branch -D sidequest/exp1`).
 
 ## Install
 
@@ -82,9 +101,9 @@ run yourself.
 - **Clone:** `cp -c -pR`, which is `clonefile(2)` per file. Instant and copy-on-write
   on APFS; it fails cleanly on other file systems.
 - **Conversation:** Claude Code stores transcripts in
-  `~/.claude/projects/<folder path with every non-alphanumeric character replaced by '-'>/<session>.jsonl`.
-  sidequest copies the session file (and its subagent folder, if any) to the clone's
-  folder key, then starts `claude --resume <id> --fork-session` there. The original
+  `~/.claude/projects/<path of the folder claude was started in, with every non-alphanumeric character replaced by '-'>/<session>.jsonl`.
+  sidequest copies the session file (and its subagent folder, if any) to the key of the
+  matching folder in the clone, then starts `claude --resume <id> --fork-session` there. The original
   transcript is never modified. This layout is **not a public interface**. If it
   changes, sidequest finds no conversation and opens a shell instead of failing
   silently.
@@ -93,7 +112,7 @@ run yourself.
   main session. Earlier messages mention the original's paths, and without this the
   fork might edit the wrong tree.
 - **Records:** `~/.local/state/sidequest/forks.tsv` (name, original, fork, session,
-  base commit, time, note). `rm` deletes only the path recorded for that fork, and
+  base commit, time, note, start folder). `rm` deletes only the path recorded for that fork, and
   only if it is exactly `<project>--NAME`.
 - **No isolation.** The fork runs as you, with your network, credentials, ports and
   global tools. Two forks running dev servers will collide on ports. For contained
