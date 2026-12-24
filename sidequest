@@ -63,7 +63,8 @@ cmd_fork() {
       --note) (( $# >= 2 )) || die "--note needs TEXT"; note=$(clean "$2"); shift 2 ;;
       --session) (( $# >= 2 )) || die "--session needs an ID"; session=$2; shift 2 ;;
       --no-claude) claude=0; shift ;;
-      -*) die "unknown option $1 (see the top of $0)" ;;
+      --rm) die "unknown option --rm; to delete a side quest, run 'sidequest rm ${name:-NAME}'" ;;
+      -*) die "unknown option $1; 'sidequest --help' lists the options" ;;
       *) [[ -z "$name" ]] || die "one NAME only (got '$name' and '$1')"; name=$1; shift ;;
     esac
   done
@@ -147,9 +148,11 @@ cmd_fork() {
 
 cmd_list() {
   local src; src=$(project_root)
-  [[ -f "$STATE" ]] || { print -r -- "no side quests yet"; return 0; }
+  local none="no side quests for $src"
+  [[ -f "$STATE" ]] || { print -r -- "$none"; return 0; }
   local line f name dst base time note state commits changed
   awk -F'\t' -v s="$src" '$2 == s { print }' "$STATE" | while IFS= read -r line; do
+    none=""
     f=( "${(@ps:\t:)line}" )
     name=$f[1] dst=$f[3] base=$f[5] time=$f[6] note=$f[7]
     if [[ ! -d "$dst" ]]; then state="gone"
@@ -161,6 +164,7 @@ cmd_list() {
     fi
     print -r -- "$name  $time  $state${note:+  — $note}"
   done
+  [[ -z "$none" ]] || print -r -- "$none"
 }
 
 cmd_fetch() {
@@ -241,6 +245,7 @@ cmd_rm() {
       fi
     fi
     if (( ! yes )); then
+      [[ -t 0 ]] || die "kept $dst: there is no terminal to confirm in; add --yes to delete it"
       read -q "?delete $dst? [y/N] " || { print; die "kept"; }
       print
     fi

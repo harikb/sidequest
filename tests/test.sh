@@ -74,6 +74,11 @@ check "malformed NAME refused" test $rc -ne 0
 out=$($SQ exp9 --session ../../etc 2>&1); rc=$?
 check "--session must be an ID" test $rc -ne 0 -a "$out" != "${out/--session must be a session ID/}" -a ! -e $P--exp9
 
+out=$($SQ exp1 --rm 2>&1); rc=$?
+check "--rm points to the rm subcommand" test $rc -ne 0 -a "$out" = "sidequest: unknown option --rm; to delete a side quest, run 'sidequest rm exp1'"
+out=$($SQ exp9 --bogus 2>&1); rc=$?
+check "an unknown option points to --help" test $rc -ne 0 -a "$out" = "sidequest: unknown option --bogus; 'sidequest --help' lists the options" -a ! -e $P--exp9
+
 out=$($SQ list)
 check "list shows the fork and its note" test "$out" != "${out/try sqlite/}"
 git -C $F -c user.name=t -c user.email=t@example.com commit -qam "exp work"
@@ -85,11 +90,13 @@ check "fetch leaves the original's working tree alone" test "$(git -C $P status 
 
 out=$($SQ rm exp1 </dev/null 2>&1); rc=$?
 check "rm without a terminal and without --yes keeps the fork" test $rc -ne 0 -a -d $F
+check "rm without a terminal says to add --yes" test "$out" != "${out/no terminal to confirm in; add --yes/}"
 $SQ rm exp1 --yes >/dev/null 2>&1
 check "rm --yes deletes the fork" test ! -e $F
 check "rm deletes the fork's conversation copy" test ! -e $T/projects/$(key $F/src)
 check "rm keeps the original" test -d $P/src -a -f $T/projects/$(key $P)/22222222-bbbb.jsonl
-check "rm drops the record" test -z "$($SQ list)"
+check "rm drops the record, and list says there are no side quests" test "$($SQ list)" = "no side quests for $P"
+check "list says so before the first fork too" test "$(SIDEQUEST_STATE=$T/no-state $SQ list)" = "no side quests for $P"
 
 out=$(SIDEQUEST_REX=$T/missing-rex $SQ exp2 --no-claude 2>&1); rc=$?
 check "without rex the fork still succeeds" test $rc -eq 0 -a -d $P--exp2
