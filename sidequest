@@ -10,9 +10,10 @@
 #
 # The fork is an APFS clone of the whole project folder (uncommitted and ignored files
 # and .git included) next to it, at <project>--NAME, on a new branch sidequest/NAME. The
-# conversation is the newest Claude Code session of the current folder, else of the
-# project's top folder (or --session ID), copied so that `claude --resume ID
-# --fork-session` finds it from the fork; the original is untouched.
+# conversation is --session ID, else the Claude Code session sidequest is run from
+# (CLAUDE_CODE_SESSION_ID), else the newest one of the current folder or, failing that, of
+# the project's top folder. It is copied so that `claude --resume ID --fork-session` finds
+# it from the fork; the original is untouched.
 # This relies on Claude Code's on-disk layout (~/.claude/projects/<start folder with every
 # non-alphanumeric character replaced by '-'>/<session>.jsonl), which is not a public
 # interface: if it changes, sidequest says so and opens a plain shell instead.
@@ -84,17 +85,26 @@ cmd_fork() {
 
   # The conversation to fork. Claude Code files it under the folder claude was started
   # in: try the current folder, then the project's top folder.
-  local from_dir="" transcript="" dir
+  local from_dir="" transcript="" dir current=0
   local -aU from_dirs=( "$PROJECTS/$(key "${PWD:A}")" "$PROJECTS/$(key "$src")" )
   if (( claude )); then
     [[ -z "$session" || "$session" =~ '^[A-Za-z0-9-]+$' ]] || die "--session must be a session ID (letters, digits, '-')"
+    # Run from inside Claude Code: fork that very session, wherever claude was started.
+    if [[ -z "$session" && "${CLAUDE_CODE_SESSION_ID:-}" =~ '^[A-Za-z0-9-]+$' ]]; then
+      session=$CLAUDE_CODE_SESSION_ID current=1
+      from_dirs+=( "$PROJECTS"/*(N/) )
+    fi
     for dir in "${from_dirs[@]}"; do
       local found=( "$dir"/${session:-*}.jsonl(N.om[1]) )
       (( $#found )) || continue
       from_dir=$dir transcript=$found[1] session=${found[1]:t:r}
       break
     done
-    if [[ -z "$transcript" ]]; then
+    if (( current )) && [[ -z "$transcript" ]]; then
+      # Do not guess another one: it would be the wrong conversation.
+      print -ru2 -- "sidequest: no saved conversation for the current Claude Code session $session (looked in $PROJECTS); the fork opens a shell. To fork another one, use --session ID"
+      claude=0 session=""
+    elif [[ -z "$transcript" ]]; then
       [[ -z "$session" ]] || die "no session $session for $src (looked in ${(j: and :)from_dirs})"
       print -ru2 -- "sidequest: no Claude Code conversation found for $src (looked in ${(j: and :)from_dirs}); the fork opens a shell"
       claude=0

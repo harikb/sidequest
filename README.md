@@ -43,10 +43,10 @@ sidequest rm NAME [--yes] [--force]                         # delete the fork an
 ```
 
 - `NAME`: 1–40 characters of `a-z`, `0-9` and `-`.
-- By default the most recent conversation started in the current folder is forked, or, if
-  there is none, the most recent one started in the project's top folder. Run from inside
-  Claude Code (`! sidequest …`), that is normally the current session. `--session ID`
-  forks a specific one.
+- Run from inside Claude Code (`! sidequest …`), it forks the session you are in, even if
+  other sessions are open in the same project. Run from an ordinary terminal, it forks the
+  most recent conversation started in the current folder or, if there is none, the most
+  recent one started in the project's top folder. `--session ID` forks a specific one.
 - `--no-claude` opens a plain shell in the fork.
 - The fork is a new folder to Claude Code, so it first asks "Trust this folder?". "No, exit"
   is preselected: choose "Yes, I trust this folder" to continue the conversation.

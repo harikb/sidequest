@@ -18,6 +18,7 @@ fail() { print -r -- "FAIL: $1"; (( failures++ )); }
 check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; fi; }
 key() { print -r -- "${1//[^A-Za-z0-9]/-}"; }
 
+unset CLAUDE_CODE_SESSION_ID   # set when the tests are run from inside Claude Code
 export SIDEQUEST_CLAUDE_PROJECTS=$T/projects SIDEQUEST_STATE=$T/state SIDEQUEST_REX=$T/fakerex
 print -r -- '#!/bin/zsh
 for a in "$@"; do print -r -- "$a"; done > "${0:h}/rex-args"' > $T/fakerex
@@ -170,6 +171,24 @@ check "rm deletes the subfolder conversation copy" test ! -e $G
 $SQ exp8 --session 22222222-bbbb >/dev/null 2>&1
 check "--session falls back to the top folder" test -f $T/projects/$(key $P--exp8/src)/22222222-bbbb.jsonl
 $SQ rm exp8 --yes >/dev/null 2>&1
+
+# Run from inside Claude Code: the session it is run from, not the newest one.
+CLAUDE_CODE_SESSION_ID=11111111-aaaa $SQ cur1 >/dev/null 2>&1
+G=$T/projects/$(key $P--cur1/src)
+check "the current session is forked although others are newer" test -f $G/11111111-aaaa.jsonl -a ! -e $G/22222222-bbbb.jsonl -a ! -e $G/33333333-cccc.jsonl
+check "claude resumes the current session" grep -qx 11111111-aaaa $T/rex-args
+$SQ rm cur1 --yes >/dev/null 2>&1
+CLAUDE_CODE_SESSION_ID=11111111-aaaa $SQ cur2 --session 22222222-bbbb >/dev/null 2>&1
+check "--session wins over the current session" grep -qx 22222222-bbbb $T/rex-args
+$SQ rm cur2 --yes >/dev/null 2>&1
+mkdir -p $T/projects/-elsewhere
+print '{}' > $T/projects/-elsewhere/44444444-dddd.jsonl
+CLAUDE_CODE_SESSION_ID=44444444-dddd $SQ cur3 >/dev/null 2>&1
+check "the current session is found when claude was started in another folder" test -f $T/projects/$(key $P--cur3/src)/44444444-dddd.jsonl
+$SQ rm cur3 --yes >/dev/null 2>&1
+out=$(CLAUDE_CODE_SESSION_ID=55555555-eeee $SQ cur4 2>&1); rc=$?
+check "a current session with no saved conversation opens a shell, not another conversation" test $rc -eq 0 -a "$out" != "${out/no saved conversation for the current Claude Code session/}" -a ! -e $T/projects/$(key $P--cur4/src) -a -z "$(grep -x claude $T/rex-args)"
+$SQ rm cur4 --yes >/dev/null 2>&1
 
 # Outside git: no branch, and list and rm still work.
 mkdir $T/plain
