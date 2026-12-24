@@ -5,6 +5,8 @@ Fork your project **and your Claude Code conversation** into a new
 clutters the main thread. Rex is a terminal and multiplexer from Superlogical; sidequest
 also works without it.
 
+<img src="https://github.com/user-attachments/assets/8efc7b6e-ef94-4361-b98b-4774a3b28fe7" width="600" alt="Demo: running sidequest in Claude Code clones the project and the conversation, opens a new Rex session, and Claude resumes there in its own folder and branch">
+
 ```sh
 ! sidequest exp1 --note "try the SQLite backend"     # typed at the Claude Code prompt
 ```
