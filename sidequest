@@ -5,13 +5,15 @@
 #   sidequest NAME [--note TEXT] [--session ID] [--no-claude]   fork and open a Rex session
 #   sidequest list                                              forks of this project
 #   sidequest fetch NAME                                        fork's HEAD -> branch sidequest/NAME here
-#   sidequest rm NAME [--yes]                                   delete the fork (asks first)
+#   sidequest rm NAME [--yes] [--force]                         delete the fork (asks first; --yes refuses if
+#                                                               commits exist only there, unless --force)
 #
 # The fork is an APFS clone of the whole project folder (uncommitted and ignored files
-# and .git included) next to it, at <project>--NAME. The conversation is the newest
-# Claude Code session of the project (or --session ID), copied so that
-# `claude --resume ID --fork-session` finds it from the fork; the original is untouched.
-# This relies on Claude Code's on-disk layout (~/.claude/projects/<path with every
+# and .git included) next to it, at <project>--NAME, on a new branch sidequest/NAME. The
+# conversation is the newest Claude Code session of the current folder, else of the
+# project's top folder (or --session ID), copied so that `claude --resume ID
+# --fork-session` finds it from the fork; the original is untouched.
+# This relies on Claude Code's on-disk layout (~/.claude/projects/<start folder with every
 # non-alphanumeric character replaced by '-'>/<session>.jsonl), which is not a public
 # interface: if it changes, sidequest says so and opens a plain shell instead.
 #
@@ -40,7 +42,9 @@ rex_bin() {
   fi
 }
 
-# Prints the fork's record for this project: name src dst session base time note
+# Prints the fork's record for this project: name src dst session base time note start
+# (start, the folder the fork's claude starts in, is missing in older records). Split
+# records with cut, awk -F or (ps:\t:), never `read`: it collapses empty fields.
 record() {
   local name=$1 src=$2
   [[ -f "$STATE" ]] || return 1
@@ -66,36 +70,52 @@ cmd_fork() {
   [[ -n "$name" ]] || die "usage: sidequest NAME [--note TEXT] [--session ID] [--no-claude]"
   valid_name "$name"
 
-  local src rel dst
+  local src rel dst start
   src=$(project_root)
   rel=${${PWD:A}#$src}; rel=${rel#/}
   dst="$src--$name"
+  start="$dst${rel:+/$rel}"
   [[ ! -e "$dst" ]] || die "$dst already exists; pick another NAME or 'sidequest rm $name'"
+  # A .git file or link points at a repository elsewhere: the clone would share it, and
+  # switching branches in the clone would switch the original.
+  [[ ! -e "$src/.git" || ( -d "$src/.git" && ! -L "$src/.git" ) ]] || die "$src is a linked worktree or submodule (its .git points elsewhere), so a clone would share its branches with the original; run sidequest from a full checkout"
   [[ ! -e "$src/.git/index.lock" ]] || print -ru2 -- "sidequest: warning: $src/.git/index.lock exists (a git command is running); the fork may need 'rm .git/index.lock'"
 
-  # The conversation to fork.
-  local from_dir="$PROJECTS/$(key "$src")" transcript=""
+  # The conversation to fork. Claude Code files it under the folder claude was started
+  # in: try the current folder, then the project's top folder.
+  local from_dir="" transcript="" dir
+  local -aU from_dirs=( "$PROJECTS/$(key "${PWD:A}")" "$PROJECTS/$(key "$src")" )
   if (( claude )); then
-    if [[ -n "$session" ]]; then
-      [[ "$session" =~ '^[A-Za-z0-9-]+$' ]] || die "--session must be a session ID (letters, digits, '-')"
-      transcript="$from_dir/$session.jsonl"
-      [[ -f "$transcript" ]] || die "no session $session for $src (looked for $transcript)"
-    else
-      local newest=( "$from_dir"/*.jsonl(N.om[1]) )
-      if (( $#newest )); then transcript=$newest[1]; session=${transcript:t:r}
-      else
-        print -ru2 -- "sidequest: no Claude Code conversation found for $src (looked in $from_dir); the fork opens a shell"
-        claude=0
-      fi
+    [[ -z "$session" || "$session" =~ '^[A-Za-z0-9-]+$' ]] || die "--session must be a session ID (letters, digits, '-')"
+    for dir in "${from_dirs[@]}"; do
+      local found=( "$dir"/${session:-*}.jsonl(N.om[1]) )
+      (( $#found )) || continue
+      from_dir=$dir transcript=$found[1] session=${found[1]:t:r}
+      break
+    done
+    if [[ -z "$transcript" ]]; then
+      [[ -z "$session" ]] || die "no session $session for $src (looked in ${(j: and :)from_dirs})"
+      print -ru2 -- "sidequest: no Claude Code conversation found for $src (looked in ${(j: and :)from_dirs}); the fork opens a shell"
+      claude=0
     fi
   fi
 
   # Clone the folder (APFS clonefile per file: instant, no extra disk until changed).
   cp -c -pR "$src" "$dst" 2>/dev/null || { rm -rf "$dst"; die "could not clone $src to $dst (it must be on an APFS volume with room for the metadata)"; }
 
+  # Its own branch, so that commits and pushes from the fork stay off the main session's
+  # branch. No hooks: no files change, and a failing hook must not look like a failed switch.
+  if [[ -e "$dst/.git" ]]; then
+    local err
+    err=$(git -C "$dst" -c core.hooksPath=/dev/null switch -c "sidequest/$name" 2>&1) || {
+      rm -rf -- "$dst"
+      die "could not create branch sidequest/$name in the fork, so the fork was removed: $err"$'\n'"If the branch is left from an earlier side quest, pick another NAME or delete it (git branch -D sidequest/$name)"
+    }
+  fi
+
   local cmd=()
   if (( claude )); then
-    local to_dir="$PROJECTS/$(key "$dst")"
+    local to_dir="$PROJECTS/$(key "$start")"
     mkdir -p "$to_dir"
     cp -c -p "$transcript" "$to_dir/"
     [[ ! -d "$from_dir/$session" ]] || cp -c -pR "$from_dir/$session" "$to_dir/"
@@ -106,9 +126,9 @@ cmd_fork() {
   local base=""
   base=$(git -C "$dst" rev-parse HEAD 2>/dev/null) || base=""
   mkdir -p "${STATE:h}"
-  print -r -- "$name"$'\t'"$src"$'\t'"$dst"$'\t'"${session:-}"$'\t'"$base"$'\t'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"$'\t'"$note" >> "$STATE"
+  print -r -- "$name"$'\t'"$src"$'\t'"$dst"$'\t'"${session:-}"$'\t'"$base"$'\t'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"$'\t'"$note"$'\t'"$start" >> "$STATE"
 
-  local start="$dst${rel:+/$rel}" rex
+  local rex
   rex=$(rex_bin)
   print -r -- "forked $src -> $dst${session:+ (conversation $session)}"
   if [[ -n "$rex" ]]; then
@@ -128,8 +148,17 @@ cmd_fork() {
 cmd_list() {
   local src; src=$(project_root)
   [[ -f "$STATE" ]] || { print -r -- "no side quests yet"; return 0; }
-  awk -F'\t' -v s="$src" '$2 == s { print }' "$STATE" | while IFS=$'\t' read -r name _ dst session base time note; do
-    local state="gone"; [[ -d "$dst" ]] && state="$(git -C "$dst" log --oneline "$base"..HEAD 2>/dev/null | wc -l | tr -d ' ') new commits, $(git -C "$dst" status --porcelain 2>/dev/null | wc -l | tr -d ' ') changed files"
+  local line f name dst base time note state commits changed
+  awk -F'\t' -v s="$src" '$2 == s { print }' "$STATE" | while IFS= read -r line; do
+    f=( "${(@ps:\t:)line}" )
+    name=$f[1] dst=$f[3] base=$f[5] time=$f[6] note=$f[7]
+    if [[ ! -d "$dst" ]]; then state="gone"
+    elif [[ ! -e "$dst/.git" ]]; then state="not a git repository"
+    else
+      commits=$(git -C "$dst" log --oneline "$base"..HEAD 2>/dev/null | wc -l | tr -d ' ') || commits="?"
+      changed=$(git -C "$dst" status --porcelain 2>/dev/null | wc -l | tr -d ' ') || changed="?"
+      state="$commits new commits, $changed changed files"
+    fi
     print -r -- "$name  $time  $state${note:+  — $note}"
   done
 }
@@ -147,35 +176,86 @@ cmd_fetch() {
   [[ -z "$(git -C "$dst" status --porcelain)" ]] || print -r -- "note: the fork also has uncommitted changes, which were not fetched"
 }
 
+# Prints the hashes of commits that exist only in the fork: on any of its refs or HEAD, but
+# reachable neither from the original's refs (fetched) nor from the fork's remote-tracking
+# refs (pushed). The original's objects are borrowed so that git can walk its refs.
+unsaved_commits() {
+  local src=$1 dst=$2 objects head refs
+  objects=$(git -C "$src" rev-parse --path-format=absolute --git-path objects) || return 1
+  refs=$(git -C "$src" for-each-ref --format='^%(objectname)') || return 1
+  head=$(git -C "$src" rev-parse -q --verify HEAD) && refs+=$'\n'"^$head"
+  print -r -- "$refs" | sed '/^$/d' |
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" git -C "$dst" rev-list --all --not --remotes --not --stdin
+}
+
+# Deletes the conversations filed under a deleted fork's folder, unless another recorded
+# fork's folder has the same key (p--a/b and p--a-b do).
+drop_conversations() {
+  local k line f
+  k=$(key "$1")
+  while IFS= read -r line; do
+    f=( "${(@ps:\t:)line}" )
+    if [[ "$(key "$f[3]")" == "$k" || "$(key "${f[8]:-}")" == "$k" ]]; then
+      print -ru2 -- "sidequest: kept $PROJECTS/$k: side quest '$f[1]' uses it too"
+      return 0
+    fi
+  done < "$STATE"
+  [[ ! -d "$PROJECTS/$k" ]] || rm -rf -- "$PROJECTS/$k"
+}
+
 cmd_rm() {
-  local yes=0
-  [[ "${2:-}" == "--yes" ]] && { yes=1; set -- "$1"; }
-  (( $# == 1 )) || die "usage: sidequest rm NAME [--yes]"
-  valid_name "$1"
-  local src rec dst session
+  local yes=0 force=0 name="" usage="usage: sidequest rm NAME [--yes] [--force]"
+  while (( $# )); do
+    case "$1" in
+      --yes) yes=1 ;;
+      --force) force=1 ;;
+      -*) die "unknown option $1; $usage" ;;
+      *) [[ -z "$name" ]] || die "one NAME only (got '$name' and '$1')"; name=$1 ;;
+    esac
+    shift
+  done
+  [[ -n "$name" ]] || die "$usage"
+  valid_name "$name"
+  local src rec dst start
   src=$(project_root)
-  rec=$(record "$1" "$src") || die "no side quest '$1' for $src ('sidequest list' shows them)"
-  dst=$(print -r -- "$rec" | cut -f3); session=$(print -r -- "$rec" | cut -f4)
-  [[ "$dst" == "$src--$1" && "$dst" != "$src" ]] || die "refusing: recorded path $dst is not $src--$1"
+  rec=$(record "$name" "$src") || die "no side quest '$name' for $src ('sidequest list' shows them)"
+  dst=$(print -r -- "$rec" | cut -f3); start=$(print -r -- "$rec" | cut -f8)
+  [[ "$dst" == "$src--$name" && "$dst" != "$src" ]] || die "refusing: recorded path $dst is not $src--$name"
   if [[ -d "$dst" ]]; then
-    local dirty; dirty=$(git -C "$dst" status --short 2>/dev/null | head -5)
-    [[ -z "$dirty" ]] || print -r -- "$dst has uncommitted changes:"$'\n'"$dirty"
+    if [[ -e "$dst/.git" ]]; then
+      local dirty unsaved commits
+      dirty=$(git -C "$dst" status --short 2>/dev/null) || dirty="(git status failed)"
+      [[ -z "$dirty" ]] || print -r -- "$dst has uncommitted changes:"$'\n'"${(F)${(f)dirty}[1,5]}"
+      if unsaved=$(unsaved_commits "$src" "$dst"); then
+        commits=( ${(f)unsaved} )
+        if (( $#commits )); then
+          print -r -- "$dst has $#commits commit(s) that exist only there:"
+          git -C "$dst" --no-pager log --no-walk=unsorted --no-color --format='  %h %s' "${(@)commits[1,5]}"
+          (( $#commits <= 5 )) || print -r -- "  ... and $(( $#commits - 5 )) more"
+          print -r -- "to keep them, run 'sidequest fetch $name' (saves the fork's current branch) or push them from the fork"
+          (( ! yes || force )) || die "refusing to delete unsaved commits with --yes; save them, or add --force to delete them"
+        fi
+      else
+        print -r -- "could not check $dst for commits that exist only there"
+        (( ! yes || force )) || die "refusing to delete it with --yes; check it yourself, then add --force"
+      fi
+    fi
     if (( ! yes )); then
       read -q "?delete $dst? [y/N] " || { print; die "kept"; }
       print
     fi
     rm -rf -- "$dst"
   fi
-  local to_dir="$PROJECTS/$(key "$dst")"
-  [[ ! -d "$to_dir" ]] || rm -rf -- "$to_dir"
-  awk -F'\t' -v n="$1" -v s="$src" '!($1 == n && $2 == s)' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
-  print -r -- "removed side quest '$1' (close its Rex session yourself)"
+  awk -F'\t' -v n="$name" -v s="$src" '!($1 == n && $2 == s)' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+  drop_conversations "$dst"
+  [[ "$start" != "$dst"/* ]] || drop_conversations "$start"
+  print -r -- "removed side quest '$name' (close its Rex session yourself)"
 }
 
 case "${1:-}" in
   list) shift; cmd_list "$@" ;;
   fetch) shift; cmd_fetch "$@" ;;
   rm) shift; cmd_rm "$@" ;;
-  ""|-h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ""|-h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) cmd_fork "$@" ;;
 esac
