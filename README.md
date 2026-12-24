@@ -48,11 +48,14 @@ sidequest rm NAME [--yes] [--force]                         # delete the fork an
   Claude Code (`! sidequest …`), that is normally the current session. `--session ID`
   forks a specific one.
 - `--no-claude` opens a plain shell in the fork.
+- The fork is a new folder to Claude Code, so it first asks "Trust this folder?". "No, exit"
+  is preselected: choose "Yes, I trust this folder" to continue the conversation.
 - Run it anywhere inside the project. The fork is made from the git top level (or the
   current folder outside git). Linked worktrees and submodules are refused: their `.git`
   points to a repository elsewhere, which the clone would share.
 - `rm` lists uncommitted changes and commits that exist only in the fork, then asks.
-  `--yes` skips the question, but refuses if there are such commits; `--yes --force`
+  `--yes` skips the question (needed with `! sidequest rm …` in Claude Code, which has no
+  terminal to answer in), but refuses if there are such commits; `--yes --force`
   deletes them too. A commit is safe if the original has it on a branch or tag (you
   fetched it) or a remote-tracking branch in the fork has it (you pushed it).
 
@@ -99,7 +102,8 @@ run yourself.
 ## How it works, and its limits
 
 - **Clone:** `cp -c -pR`, which is `clonefile(2)` per file. Instant and copy-on-write
-  on APFS; it fails cleanly on other file systems.
+  on APFS. On other file systems macOS's `cp` silently falls back to a full copy, which
+  works but takes time and disk space.
 - **Conversation:** Claude Code stores transcripts in
   `~/.claude/projects/<path of the folder claude was started in, with every non-alphanumeric character replaced by '-'>/<session>.jsonl`.
   sidequest copies the session file (and its subagent folder, if any) to the key of the
