@@ -1,0 +1,181 @@
+#!/bin/zsh
+# sidequest: fork the current project folder and its Claude Code conversation into a
+# new Rex session, for an experiment that must not touch the main thread.
+#
+#   sidequest NAME [--note TEXT] [--session ID] [--no-claude]   fork and open a Rex session
+#   sidequest list                                              forks of this project
+#   sidequest fetch NAME                                        fork's HEAD -> branch sidequest/NAME here
+#   sidequest rm NAME [--yes]                                   delete the fork (asks first)
+#
+# The fork is an APFS clone of the whole project folder (uncommitted and ignored files
+# and .git included) next to it, at <project>--NAME. The conversation is the newest
+# Claude Code session of the project (or --session ID), copied so that
+# `claude --resume ID --fork-session` finds it from the fork; the original is untouched.
+# This relies on Claude Code's on-disk layout (~/.claude/projects/<path with every
+# non-alphanumeric character replaced by '-'>/<session>.jsonl), which is not a public
+# interface: if it changes, sidequest says so and opens a plain shell instead.
+#
+# Overrides (for tests): SIDEQUEST_CLAUDE_PROJECTS, SIDEQUEST_STATE, SIDEQUEST_REX.
+emulate -L zsh
+setopt err_exit no_unset pipe_fail
+
+PROJECTS="${SIDEQUEST_CLAUDE_PROJECTS:-$HOME/.claude/projects}"
+STATE="${SIDEQUEST_STATE:-$HOME/.local/state/sidequest}/forks.tsv"
+
+die() { print -ru2 -- "sidequest: $*"; exit 1; }
+key() { print -r -- "${1//[^A-Za-z0-9]/-}"; }
+clean() { print -r -- "${${1//[$'\t\n\r']/ }//[^[:print:]]/}"; }   # one line, printable only
+
+project_root() {
+  local top
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || top=$PWD
+  print -r -- "${top:A}"
+}
+
+rex_bin() {
+  if [[ -n "${SIDEQUEST_REX:-}" ]]; then [[ -x "$SIDEQUEST_REX" ]] && print -r -- "$SIDEQUEST_REX"; return 0; fi
+  local app="/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+  if (( $+commands[rex] )); then print -r -- "$commands[rex]"
+  elif [[ -x "$app" ]]; then print -r -- "$app"
+  fi
+}
+
+# Prints the fork's record for this project: name src dst session base time note
+record() {
+  local name=$1 src=$2
+  [[ -f "$STATE" ]] || return 1
+  awk -F'\t' -v n="$name" -v s="$src" '$1 == n && $2 == s { r = $0 } END { if (r == "") exit 1; print r }' "$STATE"
+}
+
+valid_name() {
+  [[ "$1" =~ '^[a-z0-9][a-z0-9-]{0,39}$' ]] || die "NAME must be 1-40 characters of a-z, 0-9 and '-', starting with a letter or digit (got '$1')"
+  [[ "$1" != (list|fetch|rm) ]] || die "'$1' is a subcommand; pick another NAME"
+}
+
+cmd_fork() {
+  local name="" note="" session="" claude=1
+  while (( $# )); do
+    case "$1" in
+      --note) (( $# >= 2 )) || die "--note needs TEXT"; note=$(clean "$2"); shift 2 ;;
+      --session) (( $# >= 2 )) || die "--session needs an ID"; session=$2; shift 2 ;;
+      --no-claude) claude=0; shift ;;
+      -*) die "unknown option $1 (see the top of $0)" ;;
+      *) [[ -z "$name" ]] || die "one NAME only (got '$name' and '$1')"; name=$1; shift ;;
+    esac
+  done
+  [[ -n "$name" ]] || die "usage: sidequest NAME [--note TEXT] [--session ID] [--no-claude]"
+  valid_name "$name"
+
+  local src rel dst
+  src=$(project_root)
+  rel=${${PWD:A}#$src}; rel=${rel#/}
+  dst="$src--$name"
+  [[ ! -e "$dst" ]] || die "$dst already exists; pick another NAME or 'sidequest rm $name'"
+  [[ ! -e "$src/.git/index.lock" ]] || print -ru2 -- "sidequest: warning: $src/.git/index.lock exists (a git command is running); the fork may need 'rm .git/index.lock'"
+
+  # The conversation to fork.
+  local from_dir="$PROJECTS/$(key "$src")" transcript=""
+  if (( claude )); then
+    if [[ -n "$session" ]]; then
+      [[ "$session" =~ '^[A-Za-z0-9-]+$' ]] || die "--session must be a session ID (letters, digits, '-')"
+      transcript="$from_dir/$session.jsonl"
+      [[ -f "$transcript" ]] || die "no session $session for $src (looked for $transcript)"
+    else
+      local newest=( "$from_dir"/*.jsonl(N.om[1]) )
+      if (( $#newest )); then transcript=$newest[1]; session=${transcript:t:r}
+      else
+        print -ru2 -- "sidequest: no Claude Code conversation found for $src (looked in $from_dir); the fork opens a shell"
+        claude=0
+      fi
+    fi
+  fi
+
+  # Clone the folder (APFS clonefile per file: instant, no extra disk until changed).
+  cp -c -pR "$src" "$dst" 2>/dev/null || { rm -rf "$dst"; die "could not clone $src to $dst (it must be on an APFS volume with room for the metadata)"; }
+
+  local cmd=()
+  if (( claude )); then
+    local to_dir="$PROJECTS/$(key "$dst")"
+    mkdir -p "$to_dir"
+    cp -c -p "$transcript" "$to_dir/"
+    [[ ! -d "$from_dir/$session" ]] || cp -c -pR "$from_dir/$session" "$to_dir/"
+    local brief="This conversation was forked into a side quest named '$name'${note:+ ($note)}. Work only in $dst. The original checkout $src belongs to the main session: do not edit files, commit or run commands there, even though earlier messages refer to it."
+    cmd=(claude --resume "$session" --fork-session "$brief")
+  fi
+
+  local base=""
+  base=$(git -C "$dst" rev-parse HEAD 2>/dev/null) || base=""
+  mkdir -p "${STATE:h}"
+  print -r -- "$name"$'\t'"$src"$'\t'"$dst"$'\t'"${session:-}"$'\t'"$base"$'\t'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"$'\t'"$note" >> "$STATE"
+
+  local start="$dst${rel:+/$rel}" rex
+  rex=$(rex_bin)
+  print -r -- "forked $src -> $dst${session:+ (conversation $session)}"
+  if [[ -n "$rex" ]]; then
+    local args=(new "$name" --autostart=false --cwd "$start" --window "$name" --interactive)
+    (( $#cmd )) && args+=(--keep-open -- "${cmd[@]}")
+    if "$rex" "${args[@]}" >/dev/null; then
+      print -r -- "opened Rex session '$name' (pick it in Rex's session list)"
+      return 0
+    fi
+    print -ru2 -- "sidequest: rex could not create the session; start it yourself:"
+  else
+    print -ru2 -- "sidequest: Rex CLI not found; start the fork yourself:"
+  fi
+  print -ru2 -- "  cd ${(q)start}${cmd:+ && ${(j: :)${(q)cmd[@]}}}"
+}
+
+cmd_list() {
+  local src; src=$(project_root)
+  [[ -f "$STATE" ]] || { print -r -- "no side quests yet"; return 0; }
+  awk -F'\t' -v s="$src" '$2 == s { print }' "$STATE" | while IFS=$'\t' read -r name _ dst session base time note; do
+    local state="gone"; [[ -d "$dst" ]] && state="$(git -C "$dst" log --oneline "$base"..HEAD 2>/dev/null | wc -l | tr -d ' ') new commits, $(git -C "$dst" status --porcelain 2>/dev/null | wc -l | tr -d ' ') changed files"
+    print -r -- "$name  $time  $state${note:+  — $note}"
+  done
+}
+
+cmd_fetch() {
+  (( $# == 1 )) || die "usage: sidequest fetch NAME"
+  valid_name "$1"
+  local src rec dst
+  src=$(project_root)
+  rec=$(record "$1" "$src") || die "no side quest '$1' for $src ('sidequest list' shows them)"
+  dst=$(print -r -- "$rec" | cut -f3)
+  [[ -d "$dst" ]] || die "$dst no longer exists"
+  git -C "$src" fetch --no-tags "$dst" "HEAD:refs/heads/sidequest/$1"
+  print -r -- "branch sidequest/$1 now has the fork's HEAD; merge, cherry-pick or squash it"
+  [[ -z "$(git -C "$dst" status --porcelain)" ]] || print -r -- "note: the fork also has uncommitted changes, which were not fetched"
+}
+
+cmd_rm() {
+  local yes=0
+  [[ "${2:-}" == "--yes" ]] && { yes=1; set -- "$1"; }
+  (( $# == 1 )) || die "usage: sidequest rm NAME [--yes]"
+  valid_name "$1"
+  local src rec dst session
+  src=$(project_root)
+  rec=$(record "$1" "$src") || die "no side quest '$1' for $src ('sidequest list' shows them)"
+  dst=$(print -r -- "$rec" | cut -f3); session=$(print -r -- "$rec" | cut -f4)
+  [[ "$dst" == "$src--$1" && "$dst" != "$src" ]] || die "refusing: recorded path $dst is not $src--$1"
+  if [[ -d "$dst" ]]; then
+    local dirty; dirty=$(git -C "$dst" status --short 2>/dev/null | head -5)
+    [[ -z "$dirty" ]] || print -r -- "$dst has uncommitted changes:"$'\n'"$dirty"
+    if (( ! yes )); then
+      read -q "?delete $dst? [y/N] " || { print; die "kept"; }
+      print
+    fi
+    rm -rf -- "$dst"
+  fi
+  local to_dir="$PROJECTS/$(key "$dst")"
+  [[ ! -d "$to_dir" ]] || rm -rf -- "$to_dir"
+  awk -F'\t' -v n="$1" -v s="$src" '!($1 == n && $2 == s)' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+  print -r -- "removed side quest '$1' (close its Rex session yourself)"
+}
+
+case "${1:-}" in
+  list) shift; cmd_list "$@" ;;
+  fetch) shift; cmd_fetch "$@" ;;
+  rm) shift; cmd_rm "$@" ;;
+  ""|-h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) cmd_fork "$@" ;;
+esac
